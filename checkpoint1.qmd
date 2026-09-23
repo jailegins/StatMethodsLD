@@ -1,0 +1,343 @@
+---
+title: "BIOSTAT 707 Checkpoint 1: cohort characterization and EDA"
+author: "Jai Legins (jl1398)"
+date: now
+format:
+  html:
+    embed-resources: true
+    toc: true
+engine: knitr
+execute:
+  echo: true
+  warning: false
+  error: false
+---
+
+## 
+
+```{r}
+#| label: setup
+#| message: false 
+suppressPackageStartupMessages({ 
+  library(dplyr); library(tidyr); library(readr); library(ggplot2) 
+  }) 
+here::i_am("checkpoint1.qmd") 
+data_dir <- here::here("data") 
+out_dir <- here::here("output") 
+dir.create(out_dir, showWarnings = FALSE) 
+expected_n <- 4000 
+```
+
+```{r}
+#| label: check-data
+stopifnot(dir.exists(file.path(data_dir, "set-a")))
+stopifnot(file.exists(file.path(data_dir, "Outcomes-a.txt")))
+
+txt_files <- list.files(file.path(data_dir, "set-a"), pattern = "\\.txt$", full.names = TRUE)
+stopifnot(length(txt_files) == expected_n)
+```
+
+```{r}
+#| label: load
+read_one <- function(fp) {
+  rec_id <- sub("\\.txt$", "", basename(fp))
+  df <- read_csv(
+    fp,
+    col_types = cols(Time = col_character(), Parameter = col_character(), Value = col_double())
+  )
+  df <- df[df$Parameter != "RecordID", ]
+  df$RecordID <- rec_id
+  df[, c("RecordID", "Time", "Parameter", "Value")]
+}
+
+set_a_long <- do.call(rbind, lapply(txt_files, read_one))
+outcomes_df <- read_csv(file.path(data_dir, "Outcomes-a.txt"), col_types = cols())
+
+stopifnot(n_distinct(set_a_long$RecordID) == expected_n)
+```
+
+```{r}
+#| label: write-long
+write_csv(set_a_long, file.path(out_dir, "set-a_long.csv"))
+```
+
+```{r}
+#| label: build-static
+static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+
+static_df <- set_a_long %>%
+  filter(Parameter %in% static_vars) %>%
+  distinct(RecordID, Parameter, .keep_all = TRUE) %>%
+  select(RecordID, Parameter, Value) %>%
+  pivot_wider(names_from = Parameter, values_from = Value)
+
+outcomes_df <- outcomes_df %>%
+  mutate(RecordID = as.character(RecordID))
+```
+
+```{r}
+#| label: build-wide
+
+ts_summary <- set_a_long %>%
+  filter(!Parameter %in% static_vars) %>%
+  group_by(RecordID, Parameter) %>%
+  summarise(
+    count = n(),
+    first = dplyr::first(Value),
+    last  = dplyr::last(Value),
+    min   = min(Value, na.rm = TRUE),
+    max   = max(Value, na.rm = TRUE),
+    mean  = mean(Value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ts_wide <- ts_summary %>%
+  pivot_wider(
+    id_cols = RecordID,
+    names_from = Parameter,
+    values_from = c(count, first, last, min, max, mean),
+    names_glue = "{Parameter}_{.value}"
+  )
+
+set_a_wide <- static_df %>%
+  left_join(ts_wide, by = "RecordID") %>%
+  left_join(outcomes_df, by = "RecordID")
+
+write_csv(set_a_wide, file.path(out_dir, "set-a_wide.csv"))
+```
+
+### Checking for Impossible Values
+
+```{r}
+#| label: summary-combined-from-wide
+static_vars_sel <- c("Age", "Height", "Weight")
+ts_vars_sel <- c("HR", "Temp", "GCS", "NISysABP", "NIDiasABP",
+                  "SysABP", "DiasABP", "RespRate", "pH", "Urine")
+
+static_summary <- set_a_wide %>%
+  summarise(across(all_of(static_vars_sel),
+                    list(min = ~min(., na.rm = TRUE),
+                         max = ~max(., na.rm = TRUE),
+                         mean = ~mean(., na.rm = TRUE)),
+                    .names = "{.col}__{.fn}")) %>%
+  pivot_longer(everything(), names_to = c("Parameter", ".value"), names_sep = "__")
+
+ts_summary <- set_a_wide %>%
+  summarise(
+    across(paste0(ts_vars_sel, "_min"),  ~min(., na.rm = TRUE), .names = "{.col}"),
+    across(paste0(ts_vars_sel, "_max"),  ~max(., na.rm = TRUE), .names = "{.col}"),
+    across(paste0(ts_vars_sel, "_mean"), ~mean(., na.rm = TRUE), .names = "{.col}")
+  ) %>%
+  pivot_longer(everything(), names_to = c("Parameter", ".value"), names_pattern = "(.*)_(min|max|mean)")
+
+combined_summary <- bind_rows(static_summary, ts_summary) %>%
+  mutate(Parameter = factor(Parameter, levels = c(static_vars_sel, ts_vars_sel))) %>%
+  arrange(Parameter) %>%
+  mutate(across(c(min, max, mean), ~round(., 1)))
+
+combined_summary
+```
+
+Impossible values found:
+
+-   pH- a max of 735 was found but pH ranges from 0 to 14.
+
+    -   I wouldchange that value to 7.35, likely a result of a decimal misplacement
+
+-   Height - a minimum of 1.8 cm was found but thats nonsensical. someone likely recorded a patients height thinking the units were in meters. 1.8 meter is about 5'11. There was also a maximum if 432 cms which would place someone over 14ft tall.
+
+    -   worth assessing, setting to NA, or converting to cms which is 180.
+
+    -   the maximum height of 432cms is another example of user error
+
+-   Temp- a minimum of -17.8 was found, but no living person would be that temperature
+
+    -   could be due to an accidental flipped sign.
+
+There are suspicious numbers for HR, respRate, and Urine as well that should be explored.
+
+NAs in form -1 are handled as well.
+
+```{r}
+#| label: fix-static-vars
+set_a_wide <- set_a_wide %>%
+  mutate(
+    Height = na_if(Height, -1),
+    Weight = na_if(Weight, -1),
+    Height = ifelse(!is.na(Height) & Height < 3, Height * 100, Height),
+    Height = ifelse(!is.na(Height) & Height > 250, NA_real_, Height)
+  )
+
+write_csv(set_a_wide, file.path(out_dir, "set-a_wide.csv"))
+```
+
+## What exists at prediction time
+
+*Prose. Two or three paragraphs.*
+
+If we wanted to predict something like hospital stay length or days of survival, there will be measures that must exist before prediction time. This dataset contains several measures that were taken over various time points. At baseline (Time = 00:00), the following measures were taken: Age, Gender, Height, ICUType, and Weight. These measures automatically exist before the time of prediction, regardless of when that prediction is made. Additionally, there are 37 time-varying variables that were measured repeatedly, once, or not at all for the patients.
+
+There are also outcome variables: SAPS-I score, SOFA score, Length of Stay (days), Survival (days), and In-hospital death. Length of Stay, Survival, and In-hospital death are only knowable once the ICU stay has concluded, so using any of them as predictors would be a clear example of data leakage. SAPS-I and SOFA are a bit different because they are severity scores computed from clinical measurements collected during a specific window of the stay, so they aren't technically"future" information in the same way, but because they summarize a snapshot of the patient's condition, there may still be a risk for timing to not be overlapping with measurement and prediction.
+
+## Table 1
+
+```{r}
+#| label: table1 
+# gtsummary::tbl_summary(...) by In-hospital_death 
+table1_df <- set_a_wide %>%
+  select(RecordID, Age, Gender, Height, Weight, ICUType, `In-hospital_death`) %>%
+  mutate(
+    Gender = factor(Gender, levels = c(0, 1), labels = c("Female", "Male")),
+    ICUType = factor(ICUType, levels = c(1, 2, 3, 4),
+                      labels = c("Coronary Care", "Cardiac Surgery", "Medical ICU", "Surgical ICU")),
+    `In-hospital_death` = factor(`In-hospital_death`, levels = c(0, 1),
+                                   labels = c("Survived", "Died"))
+  )
+
+library(gtsummary)
+
+table1 <- table1_df %>%
+  select(Age, Gender, Height, Weight, ICUType, `In-hospital_death`) %>%
+  tbl_summary(
+    by = `In-hospital_death`,
+    label = list(Height ~ "Height (cm)", Weight ~ "Weight (kg)"),
+    statistic = list(all_continuous() ~ "{mean} ({sd})",
+                      all_categorical() ~ "{n} ({p}%)"),
+    missing = "ifany"
+  ) %>%
+  add_p() %>%
+  add_overall() %>%
+  bold_labels()
+
+table1
+```
+
+## Outcome summary
+
+```{r}
+#| label: outcome-summary
+outcome_vars <- c("SAPS-I", "SOFA", "Length_of_stay", "In-hospital_death")
+
+outcomes_df %>%
+  select(all_of(outcome_vars)) %>%
+  mutate(`In-hospital_death` = factor(`In-hospital_death`, levels = c(0, 1),
+                                        labels = c("Survived", "Died"))) %>%
+  tbl_summary(
+    statistic = list(all_continuous() ~ "{mean} ({sd}); {median} ({p25}, {p75})",
+                      all_categorical() ~ "{n} ({p}%)"),
+    label = list(
+      `SAPS-I` ~ "SAPS-I score",
+      SOFA ~ "SOFA score",
+      Length_of_stay ~ "Length of stay (days)",
+      `In-hospital_death` ~ "In-hospital death"
+    )
+  ) %>%
+  bold_labels()
+
+
+```
+
+## Missingness maps
+
+```{r}
+#| label: missingness-map-Wide
+#| fig-width: 10 
+#| fig-height: 7
+
+library(naniar)
+missing_df <- set_a_wide %>%
+  select(RecordID, ends_with("_count")) %>%
+  rename_with(~ sub("_count$", "", .x), ends_with("_count")) %>%
+  mutate(row_id = row_number()) %>%
+  pivot_longer(cols = -c(RecordID, row_id), names_to = "Variable", values_to = "Value") %>%
+  mutate(is_missing = is.na(Value))
+
+ggplot(missing_df, aes(x = Variable, y = row_id, fill = is_missing)) +
+  geom_tile() +
+  scale_fill_manual(values = c("FALSE" = "grey", "TRUE" = "darkblue"),
+                     labels = c("Present", "Missing"), name = "") +
+  labs(title = "Missingness Map: was each variable ever measured? (Wide Data)",
+       x = "Variable", y = "Patient (RecordID)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7),
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank())
+
+```
+
+```{r}
+#| label: missingness-map-long
+#| fig-width: 10
+#| fig-height: 7
+
+long_wide_for_missing <- set_a_long %>%
+  distinct(RecordID, Time, Parameter, .keep_all = TRUE) %>%
+  pivot_wider(
+    id_cols = c(RecordID, Time),
+    names_from = Parameter,
+    values_from = Value
+  )
+
+missing_df_long <- long_wide_for_missing %>%
+  mutate(row_id = row_number()) %>%
+  pivot_longer(
+    cols = -c(RecordID, Time, row_id),
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  mutate(is_missing = is.na(Value))
+
+ggplot(missing_df_long, aes(x = Variable, y = row_id, fill = is_missing)) +
+  geom_tile() +
+  scale_fill_manual(values = c("FALSE" = "grey", "TRUE" = "darkblue"),
+                     labels = c("Present", "Missing"), name = "") +
+  labs(title = "Missingness Map: RecordID + Time (Missingness at each time stamp",
+       x = "Variable", y = "Observation (RecordID + Time)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7),
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank())
+```
+
+## Is the missingness informative?
+
+*Prose plus a table of death rate by "variable ever measured".*
+
+```{r}
+#| label: death-rate-by-measured
+
+library(gt)
+
+count_cols <- set_a_wide %>% select(RecordID, `In-hospital_death`, ends_with("_count"))
+
+death_rate_table <- count_cols %>%
+  pivot_longer(
+    cols = ends_with("_count"),
+    names_to = "Variable",
+    values_to = "count"
+  ) %>%
+  mutate(
+    Variable = sub("_count$", "", Variable),
+    count = ifelse(is.na(count), 0, count),   # <- treat missing count as zero
+    ever_measured = ifelse(count > 0, "Measured", "Not measured")
+  ) %>%
+  group_by(Variable, ever_measured) %>%
+  summarise(
+    n = n(),
+    death_rate = mean(`In-hospital_death` == 1, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+death_rate_table
+
+death_rate_table %>%
+  gt() %>%
+  fmt_percent(columns = death_rate, decimals = 1) %>%
+  tab_header(title = "Death rate by whether a variable was ever measured")
+```
+
+This table shows that the death rate is consistently higher for those variables that were measured, allowing us to gather that the missingness is informative. An explanation could be that those patients that get seen more, and consequently have more measures taken, are also those who may be at a higher risk of death. And the opposite would be true for those not at as much risk of death. They may have more missingness as a reflection of their fewer concerns about their health.
+
+## AI-use statement
+
+I used AI to help me understand the process of using pixi and quarto because I overlooked some details about the submission of the assignment. I also used AI to help me create Table 1 and the missingness maps.
