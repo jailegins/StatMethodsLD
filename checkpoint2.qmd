@@ -1,0 +1,1063 @@
+---
+title: "BIOSTAT 707 Checkpoint 2: feature engineering and supervised modeling"
+author: "Jai Legins (jl1398)"
+date: now
+format:
+  html:
+    embed-resources: true
+    toc: true
+engine: knitr
+execute:
+  echo: true
+  warning: false
+  error: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r}
+#| label: setup
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(ggplot2)
+  library(glmnet); library(splines); library(ranger); library(pROC); library(gtsummary);library(gt)
+})
+here::i_am("checkpoint2.qmd")
+data_dir <- here::here("data")
+out_dir  <- here::here("output")
+dir.create(out_dir, showWarnings = FALSE)
+set.seed(707)
+expected_n <- 4000
+```
+
+```{r}
+#| label: check-data
+stopifnot(dir.exists(file.path(data_dir, "set-a")))
+stopifnot(file.exists(file.path(data_dir, "Outcomes-a.txt")))
+
+txt_files <- list.files(file.path(data_dir, "set-a"), pattern = "\\.txt$", full.names = TRUE)
+stopifnot(length(txt_files) == expected_n)
+```
+
+```{r}
+#| label: load
+read_one <- function(fp) {
+  rec_id <- sub("\\.txt$", "", basename(fp))
+  df <- read_csv(
+    fp,
+    col_types = cols(Time = col_character(), Parameter = col_character(), Value = col_double())
+  )
+  df <- df[df$Parameter != "RecordID", ]
+  df$RecordID <- rec_id
+  df[, c("RecordID", "Time", "Parameter", "Value")]
+}
+
+set_a_long <- do.call(rbind, lapply(txt_files, read_one))
+outcomes_df <- read_csv(file.path(data_dir, "Outcomes-a.txt"), col_types = cols()) %>%
+  mutate(RecordID = as.character(RecordID))
+
+stopifnot(n_distinct(set_a_long$RecordID) == expected_n)
+```
+
+```{r}
+#| label: build-static
+static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+
+static_df <- set_a_long %>%
+  filter(Parameter %in% static_vars) %>%
+  distinct(RecordID, Parameter, .keep_all = TRUE) %>%
+  select(RecordID, Parameter, Value) %>%
+  pivot_wider(names_from = Parameter, values_from = Value) %>%
+  mutate(
+    Height = na_if(Height, -1),
+    Weight = na_if(Weight, -1),
+    Height = ifelse(!is.na(Height) & Height < 3, Height * 100, Height),
+    Height = ifelse(!is.na(Height) & Height > 250, NA_real_, Height)
+  )
+```
+
+## 2.1 The modeling table
+
+This table has one row per ICU stay rather than several rows per stay. I
+went with one row because the predictors are already summary stats
+(count, first, last, min, max, mean) calculated across the full 0–48
+hour window for each lab/vital. That one row already describes the whole
+window. If I split it, I could make my measures even more sparse.
+Especially the ones that are only measured a few times in the 48-hour
+window. Since the assignment requires that the file be able to run
+independently of checkpoint 1, I recreated set-a_wide.csv straight from
+data/. It was also useful because I can then limit the data to the 48
+hour window and prevent leakage from information that wouldn’t actually
+be available at prediction time. There are no changes to the static
+variables since they don’t change over time.
+
+```{r}
+#| label: build-modeling-table-2.1
+
+## One row per ICU stay (not split into 0-24h / 24-48h rows) -- see prose above for why.
+# Time-varying summaries, restricted to hours 0-48 only (2.2 requirement):
+# only measurements that would actually be available at the 48h prediction
+# time are used as predictors.
+ts_summary_48h <- set_a_long %>%
+  filter(!Parameter %in% static_vars) %>%
+  mutate(
+    Time_hr = as.numeric(sub(":.*", "", Time)) + as.numeric(sub(".*:", "", Time)) / 60
+  ) %>%
+  filter(Time_hr >= 0, Time_hr <= 48) %>%
+  group_by(RecordID, Parameter) %>%
+  summarise(
+    count = n(),
+    first = dplyr::first(Value),
+    last  = dplyr::last(Value),
+    min   = min(Value, na.rm = TRUE),
+    max   = max(Value, na.rm = TRUE),
+    mean  = mean(Value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ts_wide_48h <- ts_summary_48h %>%
+  pivot_wider(
+    id_cols = RecordID,
+    names_from = Parameter,
+    values_from = c(count, first, last, min, max, mean),
+    names_glue = "{Parameter}_{.value}"
+  )
+
+modeling_df <- static_df %>%
+  left_join(ts_wide_48h, by = "RecordID") %>%
+  left_join(outcomes_df %>% select(RecordID, `In-hospital_death`), by = "RecordID") %>%
+  mutate(`In-hospital_death` = factor(`In-hospital_death`, levels = c(1, 0)))  # 1 = died = event
+
+# Layout check: exactly one row per stay, no duplicated RecordID
+stopifnot(sum(duplicated(modeling_df$RecordID)) == 0)
+stopifnot(nrow(modeling_df) == n_distinct(set_a_long$RecordID))
+
+n_stays  <- nrow(modeling_df)
+n_deaths <- sum(modeling_df$`In-hospital_death` == 1)
+```
+
+```{r}
+#| label: report-cohort-size-2.1
+pct_deaths <- round(100 * n_deaths / n_stays, 1)
+
+cat(sprintf(
+  "The modeling cohort has %d ICU stays, of which %d (%s%%) resulted in in-hospital death.",
+  n_stays, n_deaths, pct_deaths
+))
+```
+
+### 2.2 Predictor Set
+
+```{r}
+#| label: predictor-set-2.2
+non_predictor_cols <- c("RecordID", "In-hospital_death")
+candidate_predictors <- setdiff(names(modeling_df), non_predictor_cols)
+rare_threshold <- 0.05
+
+count_cols <- grep("_count$", candidate_predictors, value = TRUE)
+measurement_rate <- sapply(count_cols, function(cc) mean(modeling_df[[cc]] > 0, na.rm = TRUE))
+rare_vars <- sub("_count$", "", names(measurement_rate)[measurement_rate < rare_threshold])
+
+dropped_var_report <- tibble(
+  Parameter = sub("_count$", "", names(measurement_rate)),
+  measurement_rate = round(measurement_rate, 3)
+) %>%
+  filter(measurement_rate < rare_threshold) %>%
+  arrange(measurement_rate)
+
+rare_stat_cols <- candidate_predictors[sub("_(count|first|last|min|max|mean)$", "", candidate_predictors) %in% rare_vars]
+final_predictors <- setdiff(candidate_predictors, rare_stat_cols)
+
+stopifnot(!"RecordID" %in% final_predictors)
+stopifnot(!any(c("Length_of_stay", "Survival", "SAPS-I", "SOFA") %in% final_predictors))
+
+cat(sprintf(
+  "Starting from %d candidate predictor columns, %d measured parameters fell below the %.0f%% measurement-rate cutoff and were dropped (removing %d of their summary-stat columns). %d predictors remain for modeling.\n",
+  length(candidate_predictors), nrow(dropped_var_report), rare_threshold * 100,
+  length(rare_stat_cols), length(final_predictors)
+))
+
+dropped_var_report
+```
+
+```{r}
+#| label: predictor-type-table-2.2b
+predictor_type_count <- function(suffix) {
+  if (suffix == "static") {
+    sum(final_predictors %in% c("Age", "Gender", "Height", "ICUType", "Weight"))
+  } else {
+    sum(grepl(paste0("_", suffix, "$"), final_predictors))
+  }
+}
+
+predictor_type_table <- tibble(
+  Type = c("Static demographic", "Measurement count", "First value", "Last value",
+           "Minimum", "Maximum", "Mean"),
+  N_predictors = c(
+    predictor_type_count("static"),
+    predictor_type_count("count"),
+    predictor_type_count("first"),
+    predictor_type_count("last"),
+    predictor_type_count("min"),
+    predictor_type_count("max"),
+    predictor_type_count("mean")
+  ),
+  Clinical_reason = c(
+    "Baseline characteristics that shape a patient's starting risk and are known at admission.",
+    "How often something was checked reflects how closely a patient was being watched, and a near-zero count is itself a 'this was barely monitored' signal.",
+    "The value nearest admission -- the patient's condition at the start of the window.",
+    "The most recent value in the 48-hour window, closest to the moment we're actually predicting from.",
+    "The lowest value observed, capturing acute drops (e.g. lowest blood pressure, lowest platelet count).",
+    "The highest value observed, capturing acute spikes (e.g. highest heart rate, highest temperature).",
+    "The typical/average level over the window, apart from any single extreme reading."
+  )
+)
+
+stopifnot(sum(predictor_type_table$N_predictors) == length(final_predictors))
+
+predictor_type_table
+cat(sprintf("Total predictors used in modeling: %d\n", length(final_predictors)))
+```
+
+```{r}
+#| label: predictor-list-table-2.2c
+predictor_group <- function(p) {
+  if (p %in% c("Age", "Gender", "Height", "ICUType", "Weight")) return("Static demographic")
+  if (grepl("_count$", p)) return("Measurement count")
+  if (grepl("_first$", p)) return("First value")
+  if (grepl("_last$",  p)) return("Last value")
+  if (grepl("_min$",   p)) return("Minimum")
+  if (grepl("_max$",   p)) return("Maximum")
+  if (grepl("_mean$",  p)) return("Mean")
+  NA_character_
+}
+
+clinical_reason_lookup <- c(
+  "Static demographic" = "Baseline characteristic known at admission; shapes starting risk.",
+  "Measurement count"   = "How often it was checked; a near-zero count is itself a 'never/rarely measured' signal.",
+  "First value"         = "Condition at the start of the 48-hour window.",
+  "Last value"          = "Condition closest to the moment we're actually predicting from.",
+  "Minimum"             = "Captures acute drops (e.g. lowest blood pressure, lowest platelets).",
+  "Maximum"             = "Captures acute spikes (e.g. highest heart rate, highest temperature).",
+  "Mean"                = "Typical/average level over the window, apart from any single extreme reading."
+)
+
+predictor_list_table <- tibble(Predictor = final_predictors) %>%
+  mutate(
+    Type = sapply(Predictor, predictor_group),
+    Clinical_reason = clinical_reason_lookup[Type]
+  ) %>%
+  arrange(Type, Predictor)
+
+stopifnot(!any(is.na(predictor_list_table$Type)))
+stopifnot(nrow(predictor_list_table) == length(final_predictors))
+
+predictor_list_table
+cat(sprintf("Total predictors listed: %d\n", nrow(predictor_list_table)))
+```
+
+```{r}
+#| label: predictor-list-table-pretty-2.2d
+predictor_list_table <- predictor_list_table %>%
+  mutate(Group_label = paste0(Type, " — ", Clinical_reason))
+
+predictor_list_table %>%
+  select(Group_label, Predictor) %>%
+  gt(groupname_col = "Group_label") %>%
+  tab_header(title = "Final predictors by type") %>%
+  cols_label(Predictor = "Predictor") %>%
+  tab_options(row_group.background.color = "#f0f0f0")
+```
+
+### 2.3 Cross-Validation Setup
+
+```{r}
+#| label: cv-setup-2.3
+# Stratified outer folds: ensures each fold has a similar death rate,
+# since random folds could otherwise leave some folds with very few deaths,
+# making AUROC estimates unstable there.
+make_stratified_folds <- function(y, k) {
+  folds <- rep(NA_integer_, length(y))
+  for (lev in levels(y)) {
+    idx <- which(y == lev)
+    idx <- sample(idx)  # shuffle within this outcome class
+    folds[idx] <- rep(1:k, length.out = length(idx))
+  }
+  folds
+}
+
+outer_k <- 5
+inner_k <- 5
+
+outer_folds <- make_stratified_folds(modeling_df$`In-hospital_death`, outer_k)
+
+# Sanity check: every outer fold should have a non-trivial number of deaths,
+# or AUROC in that fold will be unreliable/undefined.
+table(outer_folds, modeling_df$`In-hospital_death`)
+```
+
+For each model, hyperparameter tuning happens only inside each outer
+training fold, using its own inner CV, the outer test fold is never used
+to pick a model’s settings. Tuning is scored by log loss or an
+equivalent, not by AUROC, because log loss rewards a predicted
+probability that’s actually close to the true outcome, while AUROC only
+checks whether sick patients are ranked above healthy ones (a model
+could rank patients well but still give badly miscalibrated
+probabilities, and AUROC alone wouldn’t catch that.) AUROC is reported
+separately, below, only as each model’s final performance metric on its
+outer test folds, never as the tuning criterion itself. 
+
+### 2.4a Which Penalty & Why
+
+Here, the tuned hyperparameter is the lasso penalty `lambda`, and
+`cv.glmnet`'s `type.measure = "deviance"` is what implements the
+log-loss-based inner-CV selection described in 2.3.
+
+```{r}
+#| label: predictor-matrix-2.4
+model_data <- modeling_df %>%
+  select(all_of(final_predictors)) %>%
+  mutate(ICUType = factor(ICUType))
+
+mf <- model.frame(~ . - 1, data = model_data, na.action = na.pass)
+x_all <- model.matrix(~ . - 1, data = mf)
+y_all <- modeling_df$`In-hospital_death`   # factor, levels c("1","0")
+
+stopifnot(nrow(x_all) == nrow(modeling_df))
+
+```
+
+### 2.4b Preprocessing (Imputation and scaling)
+
+```{r}
+#| label: preprocess-fn-2.4
+fit_preprocess <- function(train_mat) {
+  medians <- apply(train_mat, 2, median, na.rm = TRUE)
+  medians[is.na(medians)] <- 0
+  means <- numeric(ncol(train_mat))
+  sds   <- numeric(ncol(train_mat))
+  for (j in seq_len(ncol(train_mat))) {
+    col <- train_mat[, j]
+    col[is.na(col)] <- medians[j]
+    means[j] <- mean(col)
+    sds[j]   <- sd(col)
+    if (is.na(sds[j]) || sds[j] == 0) sds[j] <- 1
+  }
+  list(medians = medians, means = means, sds = sds)
+}
+
+apply_preprocess <- function(mat, prep) {
+  for (j in seq_len(ncol(mat))) {
+    col <- mat[, j]
+    col[is.na(col)] <- prep$medians[j]
+    mat[, j] <- (col - prep$means[j]) / prep$sds[j]
+  }
+  mat
+}
+```
+
+### 2.4c Nested Cross-Validation
+
+We used a pure LASSO penalty (`alpha = 1`) instead of ridge or elastic
+net. With 221 candidate predictors and only 4000 patients, many
+predictors are probably noise, especially summary stats from labs that
+were rarely measured. LASSO can shrink those uninformative predictors’
+coefficients all the way to zero, dropping them from the model, which
+ridge can’t do (ridge keeps every coefficient nonzero no matter how
+useless ). We didn’t tune `alpha` toward a general elastic net; fixing
+it at 1 just keeps things simple.
+
+```{r}
+#| label: logreg-nested-cv-2.4
+outer_auc_logreg   <- numeric(outer_k)
+oof_pred_logreg    <- rep(NA_real_, nrow(x_all))
+fold_coefs_logreg  <- vector("list", outer_k)   # NEW: coefficients kept per fold
+
+for (k in 1:outer_k) {
+  train_idx <- which(outer_folds != k)
+  test_idx  <- which(outer_folds == k)
+
+  x_train_raw <- x_all[train_idx, , drop = FALSE]
+  x_test_raw  <- x_all[test_idx,  , drop = FALSE]
+  y_train <- y_all[train_idx]
+  y_test  <- y_all[test_idx]
+
+  prep    <- fit_preprocess(x_train_raw)
+  x_train <- apply_preprocess(x_train_raw, prep)
+  x_test  <- apply_preprocess(x_test_raw,  prep)
+
+  inner_foldid <- make_stratified_folds(y_train, inner_k)
+  y_train_bin  <- as.numeric(y_train == "1")
+
+  cvfit <- cv.glmnet(x_train, y_train_bin, family = "binomial",
+                      alpha = 1, foldid = inner_foldid, type.measure = "deviance")
+  best_lambda <- cvfit$lambda.min
+
+  final_fit <- glmnet(x_train, y_train_bin, family = "binomial",
+                       alpha = 1, lambda = best_lambda)
+
+  fold_coefs_logreg[[k]] <- as.matrix(coef(final_fit))[, 1]   # NEW: save this fold's coefficients
+
+  p_test <- as.numeric(predict(final_fit, newx = x_test, type = "response"))
+  oof_pred_logreg[test_idx] <- p_test
+
+  outer_auc_logreg[k] <- as.numeric(pROC::auc(
+    pROC::roc(response = y_test, predictor = p_test, levels = c("0", "1"), direction = "<")
+  ))
+}
+
+logreg_auc_summary <- tibble(outer_fold = 1:outer_k, auc = outer_auc_logreg)
+logreg_auc_summary
+
+logreg_auc_mean <- mean(outer_auc_logreg)
+logreg_auc_sd   <- sd(outer_auc_logreg)
+cat(sprintf("Regularized logistic regression -- mean outer-fold AUROC: %.3f (SD = %.3f)\n",
+            logreg_auc_mean, logreg_auc_sd))
+```
+
+### 2.4d Coefficient Stability Across Folds
+
+```{r}
+#| label: logreg-coef-stability-2.4d
+coef_matrix <- sapply(fold_coefs_logreg, function(v) v[-1])     # drop intercept
+rownames(coef_matrix) <- names(fold_coefs_logreg[[1]])[-1]
+
+kept_matrix <- coef_matrix != 0
+times_kept  <- rowSums(kept_matrix)
+
+stability_table <- tibble(Predictor = rownames(coef_matrix), Folds_kept = times_kept) %>%
+  filter(Folds_kept > 0) %>%
+  arrange(desc(Folds_kept))
+
+n_kept_any  <- sum(times_kept > 0)
+n_kept_all5 <- sum(times_kept == outer_k)
+n_kept_once <- sum(times_kept == 1)
+
+cat(sprintf(
+  "Across the %d outer folds, %d of %d candidate predictors had a nonzero coefficient in at least one fold. %d were kept in all %d folds, while %d were kept in only one.\n",
+  outer_k, n_kept_any, length(times_kept), n_kept_all5, outer_k, n_kept_once
+))
+
+stability_table
+```
+
+Of the 224 candidate predictors, only 98 (44%) had a nonzero coefficient
+in at least one of the 5 outer folds. The other 126 were consistently
+determined to be uninformative by LASSO. Within the 98 that were kept,
+22 made it into all five folds, these are the ones LASSO determined to
+be informative regardless of which 80% of patients were included in
+training, so they’re the more reliable predictors. The other 26 were
+kept in only one fold, which could mean LASSO is picking up on sampling
+noise in those cases rather than a signal that holds up regardless of
+which patients happen to be in the training set. Predictors kept in just
+one or two folds are less reliable than those kept in all five.
+
+### 2.4e Refit all of set-a/Coefficient Plot
+
+```{r}
+#| label: logreg-refit-all-2.4e
+#| fig-height: 9
+#| fig-width: 7
+prep_all     <- fit_preprocess(x_all)
+x_all_scaled <- apply_preprocess(x_all, prep_all)
+y_all_bin    <- as.numeric(y_all == "1")
+
+full_foldid <- make_stratified_folds(y_all, inner_k)
+cvfit_all <- cv.glmnet(x_all_scaled, y_all_bin, family = "binomial",
+                        alpha = 1, foldid = full_foldid, type.measure = "deviance")
+lambda_all <- cvfit_all$lambda.min
+
+final_fit_all <- glmnet(x_all_scaled, y_all_bin, family = "binomial",
+                         alpha = 1, lambda = lambda_all)
+
+coef_all <- as.matrix(coef(final_fit_all))[, 1]
+coef_all <- coef_all[names(coef_all) != "(Intercept)"]
+
+coef_plot_df_full <- tibble(Predictor = names(coef_all), Coefficient = coef_all) %>%
+  filter(Coefficient != 0) %>%
+  arrange(desc(abs(Coefficient)))
+
+n_nonzero_full <- nrow(coef_plot_df_full)
+top_n <- 40
+
+coef_plot_df <- coef_plot_df_full %>%
+  slice_max(abs(Coefficient), n = top_n) %>%
+  arrange(Coefficient) %>%
+  mutate(Predictor = factor(Predictor, levels = Predictor))
+
+ggplot(coef_plot_df, aes(x = Coefficient, y = Predictor)) +
+  geom_segment(aes(x = 0, xend = Coefficient, yend = Predictor)) +
+  geom_point() +
+  labs(
+    title = sprintf("LASSO logistic regression: top %d of %d nonzero coefficients (set-a refit)",
+                     nrow(coef_plot_df), n_nonzero_full),
+    x = "Coefficient (standardized predictor scale)", y = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.y = element_text(size = 8))
+
+coef_plot_df_full
+```
+
+### 2.5a Predictor Selection
+
+```{r}
+#| label: spline-predictor-selection-2.5
+# Collapse the expanded ICUType dummy columns (ICUType1, ICUType2, ...) back
+# to the single original "ICUType" variable, so we don't count one
+# categorical variable as several entries when ranking by importance.
+map_to_base_var <- function(colname) {
+  if (grepl("^ICUType", colname)) return("ICUType")
+  colname
+}
+
+ranked_predictors <- coef_plot_df_full %>%
+  mutate(base_var = sapply(Predictor, map_to_base_var)) %>%
+  distinct(base_var, .keep_all = TRUE) %>%     # keep each variable's strongest entry
+  arrange(desc(abs(Coefficient)))
+
+n_spline_predictors <- 15
+spline_predictors <- head(ranked_predictors$base_var, n_spline_predictors)
+spline_predictors
+```
+
+I selected 15 predictors for the spline model by taking the
+largest-magnitude coefficients from Model 1’s LASSO refit on all of
+set-a (Section 2.4). I collapsed ICUType’s dummy columns back into one
+variable first so it wouldn’t be double counted. This kept the selection
+data-driven and consistent between Model 1 and Model 2, while staying
+within the assignment’s 10-20 predictor range. It also meant the model’s
+limited degrees of freedom were spent on the variables that already
+showed the strongest association with the outcome.
+
+### 2.5b Predictor Types (cont vs cat)
+
+```{r}
+#| label: spline-var-types-2.5
+is_binary_or_categorical <- function(var) {
+  if (var == "ICUType") return(TRUE)
+  if (var == "Gender")  return(TRUE)
+  length(unique(na.omit(modeling_df[[var]]))) <= 2
+}
+
+var_types <- tibble(
+  Variable = spline_predictors,
+  Type = ifelse(sapply(spline_predictors, is_binary_or_categorical),
+                "categorical/binary", "continuous")
+)
+var_types
+
+```
+
+### 2.5c Imputation per Fold
+
+```{r}
+#| label: spline-preprocess-fn-2.5
+get_mode <- function(x) {
+  x <- na.omit(x)
+  ux <- unique(x)
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+fit_impute_spline <- function(train_data, vars, var_types_df) {
+  impute_vals <- list()
+  for (v in vars) {
+    type <- var_types_df$Type[var_types_df$Variable == v]
+    impute_vals[[v]] <- if (v == "ICUType") get_mode(train_data[[v]])
+                         else median(train_data[[v]], na.rm = TRUE)
+  }
+  impute_vals
+}
+
+apply_impute_spline <- function(data, vars, impute_vals) {
+  for (v in vars) data[[v]][is.na(data[[v]])] <- impute_vals[[v]]
+  data
+}
+```
+
+### 2.5d Fitting the Non-Linear Model (Nested CV)
+
+```{r}
+#| label: spline-formula-fn-2.5
+build_spline_formula <- function(vars, var_types_df, df, safe_max_df_vec) {
+  terms <- sapply(vars, function(v) {
+    type <- var_types_df$Type[var_types_df$Variable == v]
+    if (type == "continuous") {
+      eff_df <- min(df, safe_max_df_vec[[v]])
+      sprintf("splines::ns(%s, df = %d)", v, eff_df)
+    } else if (v == "ICUType") {
+      "factor(ICUType)"
+    } else {
+      v
+    }
+  })
+  as.formula(paste("y_bin ~", paste(terms, collapse = " + ")))
+}
+
+log_loss <- function(y_bin, p) {
+  eps <- 1e-15
+  p <- pmin(pmax(p, eps), 1 - eps)
+  -mean(y_bin * log(p) + (1 - y_bin) * log(1 - p))
+}
+```
+
+Some predictors, like GCS_max, are pinned at the ceiling of their range
+for most patients. Most ICU patients reach the highest possible Glasgow
+Coma Scale (GCS) score of 15 for at least part of their 48 hour window,
+which leaves not enough spread in the data to support multiple spline
+knots. So, I computed the maximum spline degrees of freedom each
+variable’s distribution could actually support, using the full dataset
+once beforehand, and capped that variable’s flexibility there, even when
+a higher df was chosen for the other predictors during
+
+```{r}
+#| label: spline-safe-df-2.5
+df_grid <- c(3, 4, 5, 6)   # candidate restricted-cubic-spline degrees of freedom per term
+continuous_preds <- var_types$Variable[var_types$Type == "continuous"]
+
+
+
+get_safe_max_df <- function(x, max_requested_df) {
+  x <- na.omit(x)
+  safe_df <- 1
+  for (d in 1:max_requested_df) {
+    ok <- tryCatch({
+      splines::ns(x, df = d)
+      TRUE
+    }, error = function(e) FALSE, warning = function(w) TRUE)  # warnings OK, errors are not
+    if (ok) safe_df <- d else break
+  }
+  safe_df
+}
+
+max_requested_df <- max(df_grid)
+safe_max_df <- sapply(continuous_preds, function(v) get_safe_max_df(modeling_df[[v]], max_requested_df))
+names(safe_max_df) <- continuous_preds
+safe_max_df
+```
+
+```{r}
+#| label: spline-nested-cv-2.5
+df_grid <- c(3, 4, 5, 6)   # candidate restricted-cubic-spline degrees of freedom per term
+
+outer_auc_spline <- numeric(outer_k)
+oof_pred_spline  <- rep(NA_real_, nrow(modeling_df))
+best_df_per_fold <- integer(outer_k)
+
+for (k in 1:outer_k) {
+  train_idx <- which(outer_folds != k)   # SAME outer_folds object as Model 1
+  test_idx  <- which(outer_folds == k)
+
+  train_data <- modeling_df[train_idx, c(spline_predictors, "In-hospital_death")]
+  test_data  <- modeling_df[test_idx,  c(spline_predictors, "In-hospital_death")]
+
+  impute_vals <- fit_impute_spline(train_data, spline_predictors, var_types)
+  train_data  <- apply_impute_spline(train_data, spline_predictors, impute_vals)
+  test_data   <- apply_impute_spline(test_data,  spline_predictors, impute_vals)
+
+  train_data$y_bin <- as.numeric(train_data$`In-hospital_death` == "1")
+  test_data$y_bin  <- as.numeric(test_data$`In-hospital_death`  == "1")
+
+  # --- inner CV: pick df by log loss, never by AUROC ---
+  inner_foldid <- make_stratified_folds(train_data$`In-hospital_death`, inner_k)
+  inner_loss   <- numeric(length(df_grid))
+
+  for (j in seq_along(df_grid)) {
+    df <- df_grid[j]
+    fold_losses <- numeric(inner_k)
+    for (f in 1:inner_k) {
+      inner_train <- train_data[inner_foldid != f, ]
+      inner_val   <- train_data[inner_foldid == f, ]
+      fit <- glm(build_spline_formula(spline_predictors, var_types, df, safe_max_df),
+           data = inner_train, family = binomial())
+      p_val <- predict(fit, newdata = inner_val, type = "response")
+      fold_losses[f] <- log_loss(inner_val$y_bin, p_val)
+    }
+    inner_loss[j] <- mean(fold_losses)
+  }
+
+  best_df <- df_grid[which.min(inner_loss)]
+  best_df_per_fold[k] <- best_df
+
+  # --- refit on the FULL outer-training fold at the chosen df ---
+  final_fit <- glm(build_spline_formula(spline_predictors, var_types, best_df, safe_max_df),
+                  data = train_data, family = binomial())
+
+  p_test <- predict(final_fit, newdata = test_data, type = "response")
+  oof_pred_spline[test_idx] <- p_test
+
+  outer_auc_spline[k] <- as.numeric(pROC::auc(
+    pROC::roc(response = test_data$`In-hospital_death`, predictor = p_test,
+              levels = c("0", "1"), direction = "<")
+  ))
+}
+
+spline_auc_summary <- tibble(outer_fold = 1:outer_k, auc = outer_auc_spline, chosen_df = best_df_per_fold)
+spline_auc_summary
+
+spline_auc_mean <- mean(outer_auc_spline)
+spline_auc_sd   <- sd(outer_auc_spline)
+cat(sprintf("Non-linear (spline) logistic regression -- mean outer-fold AUROC: %.3f (SD = %.3f)\n",
+            spline_auc_mean, spline_auc_sd))
+```
+
+### 2.5e Refit all of set-a
+
+```{r}
+#| label: spline-refit-all-2.5
+full_impute_vals <- fit_impute_spline(modeling_df, spline_predictors, var_types)
+full_data <- apply_impute_spline(
+  modeling_df[, c(spline_predictors, "In-hospital_death")],
+  spline_predictors, full_impute_vals
+)
+full_data$y_bin <- as.numeric(full_data$`In-hospital_death` == "1")
+
+# use the most common df chosen across the outer folds as the final, reported choice
+final_df <- as.integer(names(sort(table(best_df_per_fold), decreasing = TRUE))[1])
+
+spline_fit_all <- glm(build_spline_formula(spline_predictors, var_types, final_df, safe_max_df),
+                       data = full_data, family = binomial())
+
+cat(sprintf("Final spline model refit on all of set-a, using df = %d (most frequently chosen across outer folds).\n", final_df))
+```
+
+### 2.5f Partial effect plots
+
+```{r}
+#| label: spline-partial-effects-2.5
+continuous_preds <- var_types$Variable[var_types$Type == "continuous"]
+plot_vars <- head(continuous_preds, 3)   # at least 3 -- adjust/add more if you'd like
+
+make_partial_effect_plot <- function(var) {
+  grid_vals <- seq(
+    quantile(full_data[[var]], 0.02, na.rm = TRUE),
+    quantile(full_data[[var]], 0.98, na.rm = TRUE),
+    length.out = 100
+  )
+  newdata <- full_data[rep(1, length(grid_vals)), , drop = FALSE]
+  newdata[[var]] <- grid_vals
+
+  pred <- predict(spline_fit_all, newdata = newdata, type = "terms", se.fit = TRUE)
+  term_name <- grep(var, colnames(pred$fit), value = TRUE)[1]
+
+  plot_df <- tibble(
+    x = grid_vals,
+    log_odds = pred$fit[, term_name],
+    se = pred$se.fit[, term_name]
+  ) %>%
+    mutate(lower = log_odds - 1.96 * se, upper = log_odds + 1.96 * se)
+
+  ggplot(plot_df, aes(x = x, y = log_odds)) +
+    geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.2) +
+    geom_line() +
+    labs(title = paste("Partial effect of", var, "on log-odds of death"),
+         x = var, y = "Centered log-odds contribution") +
+    theme_minimal()
+}
+
+for (v in plot_vars) print(make_partial_effect_plot(v))
+```
+
+**GCS_last:** The effect is essentially linear and forced that way,
+since GCS_last was capped at safe_max_df = 1 earlier due to the ceiling
+effect at GCS = 15. Within that constraint, it shows a steady, monotonic
+decrease in log-odds of death as GCS increases from 3 to 15, which makes
+clinical sense because higher consciousness scores at the end of the
+window consistently track lower mortality risk. Because the term
+couldn’t be fit as a true spline, this plot can’t confirm whether the
+real relationship bends somewhere, only that the overall direction is
+the expected one that makes clinical sense. 
+
+**Age:** Clearly non-linear, the curve is almost flat (even slightly
+negative) through the 20s–40s, then steepens noticeably from about age
+50 and up, with risk increasing the fastest in the oldest patients. This
+matches what we would clinically expect that mortality risk doesn’t rise
+uniformly with age; it compounds because each additional year matters
+more once a patient is already elderly, consistent with accumulating
+frailty and comorbidity.  
+
+**BUN_last:** Also, clearly non-linear. There is a steep rise in
+log-odds of death as BUN increases from very low values up to roughly
+50–75 mg/dL, then a flattening at higher values. This makes clinical
+sense as a saturating effect: BUN is a marker of renal dysfunction and
+dehydration, so early increases reflect meaningfully worsening kidney
+function and carry real added risk, but once a patient’s BUN is already
+very high (severe renal impairment), further increases don’t add much
+additional marginal risk because the patient is already in the
+highest-risk band. 
+
+### 2.6 Tree ensemble
+
+### 2.6a Model, Predictors, and Missing-Value handling
+
+We use a random forest (`ranger::ranger()`) as the tree ensemble. Like
+the base R `randomForest` package, `ranger` can’t handle missing values
+natively, so we impute before fitting using the same per-fold median
+(continuous) / mode (ICUType) strategy from Model 2, fit separately
+within each outer training fold to avoid leakage. We use the full set of
+221 predictors here, not the 15-variable subset from Model 2, since
+random forests handle high-dimensional predictor sets natively without
+the multicollinearity concerns that motivated restricting Model 2’s
+predictor count.
+
+We do not use early stopping, since random forests average many
+independently-grown trees rather than fitting sequentially the way
+boosting does, so adding more trees doesn’t cause overfitting and
+there’s no held-out stopping criterion to define. We fix the number of
+trees at 500 for the final, reported models, comfortably past where
+out-of-bag error typically stabilizes, and don’t tune it. To keep the
+inner hyperparameter search tractable, we use only 200 trees during
+tuning and refit the chosen configuration with 500 trees for each
+reported model; fewer trees during search only adds noise to which
+configuration looks best, it doesn’t bias the final, larger model that
+actually gets evaluated.
+
+### 2.6b Classify the full predictor set (cat vs cont)
+
+```{r}
+#| label: rf-var-types-2.6
+is_binary_or_categorical_rf <- function(var) {
+  if (var == "ICUType") return(TRUE)
+  if (var == "Gender")  return(TRUE)
+  length(unique(na.omit(modeling_df[[var]]))) <= 2
+}
+
+rf_var_types <- tibble(
+  Variable = final_predictors,
+  Type = ifelse(sapply(final_predictors, is_binary_or_categorical_rf),
+                "categorical/binary", "continuous")
+)
+```
+
+### 2.5c Tuning Grid
+
+```{r}
+#| label: rf-tuning-grid-2.6
+p <- length(final_predictors)
+mtry_grid     <- round(c(sqrt(p), p / 3))
+nodesize_grid <- c(1, 10)
+rf_grid <- expand.grid(mtry = mtry_grid, nodesize = nodesize_grid)
+
+ntree_tuning <- 200   # used only inside the inner-CV hyperparameter search
+ntree_final  <- 500   # used for the refit that actually gets evaluated/reported
+
+rf_grid
+```
+
+### 2.5d Nested CV
+
+```{r}
+#| label: rf-nested-cv-2.6
+outer_auc_rf <- numeric(outer_k)
+oof_pred_rf  <- rep(NA_real_, nrow(modeling_df))
+best_params_per_fold <- vector("list", outer_k)
+
+for (k in 1:outer_k) {
+  train_idx <- which(outer_folds != k)   # SAME outer_folds as Models 1 and 2
+  test_idx  <- which(outer_folds == k)
+
+  train_data <- modeling_df[train_idx, c(final_predictors, "In-hospital_death")] %>%
+    mutate(ICUType = factor(ICUType))
+  test_data  <- modeling_df[test_idx,  c(final_predictors, "In-hospital_death")] %>%
+    mutate(ICUType = factor(ICUType))
+
+  impute_vals <- fit_impute_spline(train_data, final_predictors, rf_var_types)
+  train_data  <- apply_impute_spline(train_data, final_predictors, impute_vals)
+  test_data   <- apply_impute_spline(test_data,  final_predictors, impute_vals)
+
+  train_data$y_fac <- factor(train_data$`In-hospital_death`, levels = c("0", "1"))
+  test_data$y_fac  <- factor(test_data$`In-hospital_death`,  levels = c("0", "1"))
+
+  # --- inner CV: pick mtry/nodesize by log loss, never by AUROC ---
+  inner_foldid <- make_stratified_folds(train_data$`In-hospital_death`, inner_k)
+  inner_loss <- numeric(nrow(rf_grid))
+
+  for (g in seq_len(nrow(rf_grid))) {
+    fold_losses <- numeric(inner_k)
+    for (f in 1:inner_k) {
+      inner_train <- train_data[inner_foldid != f, ]
+      inner_val   <- train_data[inner_foldid == f, ]
+      rf_fit <- ranger(
+  x = inner_train[, final_predictors], y = inner_train$y_fac,
+  num.trees = ntree_tuning, mtry = rf_grid$mtry[g], min.node.size = rf_grid$nodesize[g],
+  probability = TRUE
+)
+p_val <- predict(rf_fit, data = inner_val[, final_predictors])$predictions[, "1"]
+      fold_losses[f] <- log_loss(as.numeric(inner_val$y_fac == "1"), p_val)
+    }
+    inner_loss[g] <- mean(fold_losses)
+  }
+
+  best_g <- which.min(inner_loss)
+  best_params_per_fold[[k]] <- rf_grid[best_g, ]
+
+  # --- refit on the FULL outer-training fold at the chosen mtry/nodesize ---
+  final_fit <- ranger(
+  x = train_data[, final_predictors], y = train_data$y_fac,
+  num.trees = ntree_final, mtry = rf_grid$mtry[best_g], min.node.size = rf_grid$nodesize[best_g],
+  probability = TRUE
+)
+p_test <- predict(final_fit, data = test_data[, final_predictors])$predictions[, "1"]
+  oof_pred_rf[test_idx] <- p_test
+
+  outer_auc_rf[k] <- as.numeric(pROC::auc(
+    pROC::roc(response = test_data$`In-hospital_death`, predictor = p_test,
+              levels = c("0", "1"), direction = "<")
+  ))
+}
+
+rf_auc_summary <- tibble(outer_fold = 1:outer_k, auc = outer_auc_rf)
+rf_auc_summary
+
+chosen_params_table <- bind_rows(best_params_per_fold, .id = "outer_fold")
+chosen_params_table
+
+rf_auc_mean <- mean(outer_auc_rf)
+rf_auc_sd   <- sd(outer_auc_rf)
+cat(sprintf("Random forest -- mean outer-fold AUROC: %.3f (SD = %.3f)\n", rf_auc_mean, rf_auc_sd))
+```
+
+### 2.7 Comparison and Choice of Final Model
+
+### 2.7a Clinical Risk-Score Benchmarks
+
+```{r}
+#| label: benchmark-scores-2.7
+benchmark_df <- modeling_df %>%
+  select(RecordID) %>%
+  left_join(outcomes_df %>% select(RecordID, `SAPS-I`, SOFA), by = "RecordID")
+
+stopifnot(nrow(benchmark_df) == nrow(modeling_df))
+
+compute_benchmark_auc <- function(score_col) {
+  auc_per_fold <- numeric(outer_k)
+  for (k in 1:outer_k) {
+    test_idx <- which(outer_folds == k)
+    scores <- benchmark_df[[score_col]][test_idx]
+    y_test <- modeling_df$`In-hospital_death`[test_idx]
+    valid  <- scores != -1 & !is.na(scores)
+    auc_per_fold[k] <- as.numeric(pROC::auc(
+      pROC::roc(response = y_test[valid], predictor = scores[valid],
+                levels = c("0", "1"), direction = "<")
+    ))
+  }
+  auc_per_fold
+}
+
+outer_auc_saps <- compute_benchmark_auc("SAPS-I")
+outer_auc_sofa <- compute_benchmark_auc("SOFA")
+
+saps_auc_mean <- mean(outer_auc_saps); saps_auc_sd <- sd(outer_auc_saps)
+sofa_auc_mean <- mean(outer_auc_sofa); sofa_auc_sd <- sd(outer_auc_sofa)
+
+oof_pred_saps <- ifelse(benchmark_df$`SAPS-I` == -1, NA, benchmark_df$`SAPS-I`)
+oof_pred_sofa <- ifelse(benchmark_df$SOFA == -1, NA, benchmark_df$SOFA)
+
+cat(sprintf("SAPS-I -- mean outer-fold AUROC: %.3f (SD = %.3f)\n", saps_auc_mean, saps_auc_sd))
+cat(sprintf("SOFA   -- mean outer-fold AUROC: %.3f (SD = %.3f)\n", sofa_auc_mean, sofa_auc_sd))
+```
+
+### 2.7b Comparison Table
+
+```{r}
+#| label: comparison-table-2.7
+comparison_table <- tibble(
+  Model = c("Logistic regression (LASSO)", "Non-linear (splines)", "Random forest", "SAPS-I", "SOFA"),
+  Fold1 = c(outer_auc_logreg[1], outer_auc_spline[1], outer_auc_rf[1], outer_auc_saps[1], outer_auc_sofa[1]),
+  Fold2 = c(outer_auc_logreg[2], outer_auc_spline[2], outer_auc_rf[2], outer_auc_saps[2], outer_auc_sofa[2]),
+  Fold3 = c(outer_auc_logreg[3], outer_auc_spline[3], outer_auc_rf[3], outer_auc_saps[3], outer_auc_sofa[3]),
+  Fold4 = c(outer_auc_logreg[4], outer_auc_spline[4], outer_auc_rf[4], outer_auc_saps[4], outer_auc_sofa[4]),
+  Fold5 = c(outer_auc_logreg[5], outer_auc_spline[5], outer_auc_rf[5], outer_auc_saps[5], outer_auc_sofa[5]),
+  Mean  = c(logreg_auc_mean, spline_auc_mean, rf_auc_mean, saps_auc_mean, sofa_auc_mean),
+  SD    = c(logreg_auc_sd,   spline_auc_sd,   rf_auc_sd,   saps_auc_sd,   sofa_auc_sd)
+) %>% mutate(across(where(is.numeric), ~round(., 3)))
+
+comparison_table
+```
+
+### 2.7c ROC Curves
+
+```{r}
+#| label: roc-plot-2.7
+make_roc_df <- function(y, pred, model_name) {
+  valid <- !is.na(pred)
+  roc_obj <- pROC::roc(response = y[valid], predictor = pred[valid],
+                        levels = c("0", "1"), direction = "<")
+  tibble(Model = model_name, FPR = 1 - roc_obj$specificities, TPR = roc_obj$sensitivities)
+}
+
+y_outcome <- modeling_df$`In-hospital_death`
+
+roc_data <- bind_rows(
+  make_roc_df(y_outcome, oof_pred_logreg, "Logistic regression (LASSO)"),
+  make_roc_df(y_outcome, oof_pred_spline, "Non-linear (splines)"),
+  make_roc_df(y_outcome, oof_pred_rf,     "Random forest"),
+  make_roc_df(y_outcome, oof_pred_saps,   "SAPS-I"),
+  make_roc_df(y_outcome, oof_pred_sofa,   "SOFA")
+)
+
+ggplot(roc_data, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  labs(title = "Out-of-fold ROC curves", x = "False positive rate", y = "True positive rate") +
+  theme_minimal()
+```
+
+### 2.7d Does the Best Model Beat the Benchmarks?
+
+Across the five outer folds, all three fitted models outperform both
+clinical benchmarks: mean AUROC is 0.843 (logistic regression), 0.836
+(splines), and 0.840 (random forest), versus 0.650 (SAPS-I) and 0.623
+(SOFA). The smallest gap between any fitted model and the stronger
+benchmark (0.836 - 0.650 = 0.186) is roughly five times larger than
+either benchmark's own fold-to-fold SD (0.038 and 0.023) and about nine
+times larger than the fitted models' SDs (0.016-0.021) This is a real,
+robust improvement over the clinical risk scores, not evidence of
+fold-to-fold noise. 
+
+An interesting point though is the three fitted models are statistically
+not very different from one another. Logistic regression (0.843),
+splines (0.836), and random forest (0.840) differ by less than a single
+fold's SD (\~0.02), meaning that allowing non-linear effects nor moving
+to a full tree ensemble meaningfully improved discrimination over a
+simple, regularized linear model on this predictor set. So, it seems
+adding model complexity did not make much of an improvement. 
+
+### 2.7e Final Model Choice and Saved Outputs 
+
+I chose the regularized logistic regression (Model 1) as my final model.
+It had the highest mean AUROC of the three (0.843) and the smallest
+fold-to-fold SD (0.016), making it the most consistent across folds,
+though honestly all three performed about the same. Since the
+performance gap wasn’t meaningful, I based the decision on simplicity
+and interpretability instead: the LASSO penalty produces a sparse set of
+coefficients I can directly interpret (Section 2.4), it’s much cheaper
+to run and explain than a tuned random forest, and its predictions are
+easy to check and justify, all without giving up any real accuracy.
+
+```{r}
+#| label: save-outputs-2.7
+final_model_object <- list(
+  model             = final_fit_all,
+  preprocessing     = prep_all,
+  predictor_columns = colnames(x_all),
+  lambda            = lambda_all,
+  alpha             = 1,
+  model_type        = "glmnet_lasso_logistic_regression"
+)
+saveRDS(final_model_object, file.path(out_dir, "cp2_final_model.rds"))
+
+oof_predictions_df <- modeling_df %>%
+  select(RecordID, `In-hospital_death`) %>%
+  mutate(
+    logreg_pred = oof_pred_logreg,
+    spline_pred = oof_pred_spline,
+    rf_pred     = oof_pred_rf,
+    saps_score  = oof_pred_saps,
+    sofa_score  = oof_pred_sofa
+  )
+write_csv(oof_predictions_df, file.path(out_dir, "cp2_oof_predictions.csv"))
+
+cat(sprintf("Saved final model to %s\n", file.path(out_dir, "cp2_final_model.rds")))
+cat(sprintf("Saved out-of-fold predictions to %s\n", file.path(out_dir, "cp2_oof_predictions.csv")))
+```
