@@ -14,4 +14,7 @@ activate.ps1
 .RDataTmp
 
 /.quarto/
-**/*.quarto_ipynb
+**/*.quarto_ipynb!output/checkpoint3.html
+checkpoint3_files/
+!output/checkpoint3.html
+checkpoint3_files/

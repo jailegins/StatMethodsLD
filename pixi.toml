@@ -34,4 +34,4 @@ r-ranger = ">=0.18.0,<0.19"
 [tasks]
 checkpoint1 = "quarto render checkpoint1.qmd --output-dir output"
 checkpoint2 = "quarto render checkpoint2.qmd --output-dir output"
-
+checkpoint3 = { cmd = "quarto render checkpoint3.qmd && mv checkpoint3.html output/checkpoint3.html", depends-on = ["checkpoint2"] }

@@ -38,6 +38,24 @@ This renders `checkpoint2.qmd` and writes `output/checkpoint2.html`. Checkpoint 
 is fully self-contained: it reads directly from `data/` and does not depend on
 Checkpoint 1 having been run first.
 
+# Checkpoint 3: external validation
+
+Evaluates the final model from Checkpoint 2 (LASSO logistic regression) on
+set-b and set-c. Nothing is refit or tuned on those sets.
+
+### How to run
+From the project root:
+
+    pixi run --locked checkpoint3
+
+This renders `checkpoint3.qmd` to `output/checkpoint3.html`.
+
+Checkpoint 3 needs the model saved by Checkpoint 2
+(`output/cp2_final_model.rds` and `output/cp2_oof_predictions.csv`).
+[Pick one of the next two lines.]
+- The `checkpoint3` task runs `checkpoint2` first automatically.
+- Run `pixi run --locked checkpoint2` first, then `pixi run --locked checkpoint3`.
+
 ### What appears in `output/`
 
 - **`checkpoint2.html`** — the rendered report: predictor construction from the

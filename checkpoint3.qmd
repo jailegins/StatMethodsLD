@@ -1,0 +1,639 @@
+---
+title: "BIOSTAT 707 Checkpoint 3: external validation of the final model"
+author: "Jai Legins (jl1398)"
+date: now
+format:
+  html:
+    embed-resources: true
+    toc: true
+engine: knitr
+execute:
+  echo: true
+  warning: false
+  error: false
+---
+
+# Checkpoint 3
+
+```{r}
+#| label: setup
+#| message: false
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(ggplot2)
+  library(glmnet); library(pROC); library(gt)
+})
+here::i_am("checkpoint3.qmd")
+data_dir <- here::here("data")
+out_dir  <- here::here("output")
+dir.create(out_dir, showWarnings = FALSE)
+set.seed(707)
+expected_n <- 4000
+```
+
+```{r}
+#| label: check-inputs
+for (s in c("set-a", "set-b", "set-c")) stopifnot(dir.exists(file.path(data_dir, s)))
+for (f in c("Outcomes-a.txt", "Outcomes-b.txt", "Outcomes-c.txt")) {
+  stopifnot(file.exists(file.path(data_dir, f)))
+}
+
+stopifnot(file.exists(file.path(out_dir, "cp2_final_model.rds")))
+stopifnot(file.exists(file.path(out_dir, "cp2_oof_predictions.csv")))
+```
+
+## 3.1 Applying the model to set-b and set-c
+
+```{r}
+#| label: load-model
+fm <- readRDS(file.path(out_dir, "cp2_final_model.rds"))
+stopifnot(fm$model_type == "glmnet_lasso_logistic_regression")
+pred_cols <- fm$predictor_columns
+length(pred_cols)
+```
+
+```{r}
+apply_preprocess <- function(mat, prep) {
+  for (j in seq_len(ncol(mat))) {
+    col <- mat[, j]
+    col[is.na(col)] <- prep$medians[j]
+    mat[, j] <- (col - prep$means[j]) / prep$sds[j]
+  }
+  mat
+}
+```
+
+```{r}
+#| label: build-fn
+read_one <- function(fp) {
+  rec_id <- sub("\\.txt$", "", basename(fp))
+  df <- read_csv(
+    fp,
+    col_types = cols(Time = col_character(), Parameter = col_character(), Value = col_double())
+  )
+  df <- df[df$Parameter != "RecordID", ]
+  df$RecordID <- rec_id
+  df[, c("RecordID", "Time", "Parameter", "Value")]
+}
+
+static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+
+build_set <- function(set_dir, outcomes_file) {
+  txt_files <- list.files(file.path(data_dir, set_dir), pattern = "\\.txt$", full.names = TRUE)
+  stopifnot(length(txt_files) == expected_n)
+  long <- do.call(rbind, lapply(txt_files, read_one))
+  outcomes <- read_csv(file.path(data_dir, outcomes_file), col_types = cols()) |>
+    mutate(RecordID = as.character(RecordID))
+  stopifnot(n_distinct(long$RecordID) == expected_n)
+
+  static_df <- long |>
+    filter(Parameter %in% static_vars) |>
+    distinct(RecordID, Parameter, .keep_all = TRUE) |>
+    select(RecordID, Parameter, Value) |>
+    pivot_wider(names_from = Parameter, values_from = Value) |>
+    mutate(
+      Height = na_if(Height, -1),
+      Weight = na_if(Weight, -1),
+      Height = ifelse(!is.na(Height) & Height < 3, Height * 100, Height),
+      Height = ifelse(!is.na(Height) & Height > 250, NA_real_, Height)
+    )
+
+  ts_wide <- long |>
+    filter(!Parameter %in% static_vars) |>
+    mutate(Time_hr = as.numeric(sub(":.*", "", Time)) + as.numeric(sub(".*:", "", Time)) / 60) |>
+    filter(Time_hr >= 0, Time_hr <= 48) |>
+    group_by(RecordID, Parameter) |>
+    summarise(
+      count = n(),
+      first = dplyr::first(Value),
+      last  = dplyr::last(Value),
+      min   = min(Value, na.rm = TRUE),
+      max   = max(Value, na.rm = TRUE),
+      mean  = mean(Value, na.rm = TRUE),
+      .groups = "drop"
+    ) |>
+    pivot_wider(
+      id_cols = RecordID,
+      names_from = Parameter,
+      values_from = c(count, first, last, min, max, mean),
+      names_glue = "{Parameter}_{.value}"
+    )
+
+  df <- static_df |>
+    left_join(ts_wide, by = "RecordID") |>
+    left_join(outcomes |> select(RecordID, death = `In-hospital_death`, saps = `SAPS-I`, sofa = SOFA),
+              by = "RecordID")
+  stopifnot(!anyDuplicated(df$RecordID), !anyNA(df$death))
+  df
+}
+
+# same columns, same order. A parameter never measured in this set becomes an all-NA column, which the set-a medians then fill.
+make_x <- function(df, pc) {
+  raw <- unique(sub("^ICUType.*", "ICUType", pc))
+  for (v in setdiff(raw, names(df))) df[[v]] <- NA_real_
+  d <- df[, raw]
+  d$ICUType <- factor(d$ICUType, levels = 1:4)
+  mf <- model.frame(~ . - 1, data = d, na.action = na.pass)
+  x <- model.matrix(~ . - 1, data = mf)
+  stopifnot(all(pc %in% colnames(x)))
+  x[, pc, drop = FALSE]
+}
+
+score_set <- function(df) {
+  x_raw <- make_x(df, pred_cols)
+  x_sc  <- apply_preprocess(x_raw, fm$preprocessing)
+  p <- as.numeric(predict(fm$model, newx = x_sc, type = "response"))
+  list(df = df, x_raw = x_raw, x_sc = x_sc, p = p, y = df$death)
+}
+
+B <- score_set(build_set("set-b", "Outcomes-b.txt"))
+C <- score_set(build_set("set-c", "Outcomes-c.txt"))
+```
+
+Number of stays and deaths in set-b and in set-c:
+
+```{r}
+#| label: cohort-counts
+cohort_tbl <- tibble(
+  Set = c("set-b", "set-c"),
+  Stays = c(length(B$y), length(C$y)),
+  Deaths = c(sum(B$y), sum(C$y))
+) |> mutate(`Death rate` = Deaths / Stays)
+
+cohort_tbl |>
+  gt() |> fmt_percent(`Death rate`, decimals = 1) |>
+  fmt_number(c(Stays, Deaths), decimals = 0) |>
+  tab_header(title = "Table 1. Evaluation cohorts")
+```
+
+Set-b has 4,000 stays in which 568 deaths occur (14.2%) and Set-c has 4,000 stays in which 585 deaths occur (14.6%).
+
+## 3.2 Discrimination
+
+```{r}
+#| label: auroc
+auc_fast <- function(y, s) {
+  r <- rank(s); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+auc_boot <- function(y, s, nb = 2000) {
+  n <- length(y)
+  a <- replicate(nb, { i <- sample.int(n, replace = TRUE); auc_fast(y[i], s[i]) })
+  quantile(a, c(0.025, 0.975))
+}
+auc_row <- function(model, set, y, s) {
+  ok <- !is.na(s)
+  y <- y[ok]; s <- s[ok]
+  ci <- auc_boot(y, s)
+  tibble(Model = model, Set = set, N = length(y), Deaths = sum(y),
+         AUROC = auc_fast(y, s), Lower = ci[1], Upper = ci[2])
+}
+na_if_neg <- function(x) ifelse(x < 0, NA, x)
+
+auroc_tbl <- bind_rows(
+  auc_row("LASSO (CP2 final)", "set-b", B$y, B$p),
+  auc_row("SAPS-I", "set-b", B$y, na_if_neg(B$df$saps)),
+  auc_row("SOFA", "set-b", B$y, na_if_neg(B$df$sofa)),
+  auc_row("LASSO (CP2 final)", "set-c", C$y, C$p),
+  auc_row("SAPS-I", "set-c", C$y, na_if_neg(C$df$saps)),
+  auc_row("SOFA", "set-c", C$y, na_if_neg(C$df$sofa))
+)
+
+auroc_tbl |>
+  gt(groupname_col = "Set") |>
+  fmt_number(c(AUROC, Lower, Upper), decimals = 3) |>
+  cols_label(Lower = "95% CI lower", Upper = "95% CI upper") |>
+  tab_header(title = "Table 2. External AUROC with bootstrap 95% CI")
+```
+
+From the table comparing the Checkpoint 2 CV AUROC (mean and standard deviation) with the set-b and set-c AUROC, we can see that overall the model discriminates well on both sets. My Checkpoint 2 mean was 0.843 (SD 0.016), and the external AUROCs of 0.857 on set-b and 0.858 on set-c are very close, slightly higher in fact, so the CV estimate was not optimistic. Small differences are expected when AUROC is measured on a new sample, and the gap here (about 0.014 to 0.015, less than one fold SD) is small enough to be explained by chance.
+
+Checkpoint 2 cross-validation versus external performance
+
+```{r}
+#| label: cv-vs-ext
+cv_mean <- 0.843   # CP2 section 2.7: logistic regression (LASSO), mean outer-fold AUROC
+cv_sd   <- 0.016   # CP2 section 2.7: SD across the 5 outer folds
+
+oof <- read_csv(file.path(out_dir, "cp2_oof_predictions.csv"), col_types = cols())
+oof_y <- as.numeric(oof$`In-hospital_death` == 1)
+pooled_oof_auc <- auc_fast(oof_y, oof$logreg_pred)
+
+ext <- auroc_tbl |> filter(Model == "LASSO (CP2 final)")
+cmp <- tibble(
+  Source = c("Checkpoint 2 CV (5 outer folds)", "set-b", "set-c"),
+  AUROC = c(cv_mean, ext$AUROC),
+  `SD / 95% CI` = c(sprintf("SD %.3f", cv_sd),
+                    sprintf("%.3f to %.3f", ext$Lower, ext$Upper)),
+  `Difference from CV mean` = c(NA, ext$AUROC - cv_mean),
+  `In units of fold SD` = c(NA, (ext$AUROC - cv_mean) / cv_sd)
+)
+cmp |>
+  gt() |> fmt_number(c(AUROC, `Difference from CV mean`, `In units of fold SD`), decimals = 3) |>
+  sub_missing(missing_text = "") |>
+  tab_header(title = "Table 3. Cross-validated vs external AUROC")
+```
+
+The CV mean was 0.843 (SD 0.016), and the external AUROCs were 0.857 on set-b and 0.858 on set-c, so it did a little better, not worse.
+
+```{r}
+#| label: cv-vs-ext-text
+#| echo: false
+b_in <- cv_mean >= ext$Lower[1] && cv_mean <= ext$Upper[1]
+c_in <- cv_mean >= ext$Lower[2] && cv_mean <= ext$Upper[2]
+
+pooled_oof_auc
+b_in
+c_in
+```
+
+The pooled out-of-fold AUROC from Checkpoint 2 is 0.842, very close to the fold mean of 0.843, so the CV estimate is consistent however it is averaged. The CV mean falls inside the set-b interval and just outside the set-c interval (0.843 vs a lower bound of 0.844), a miss of about 0.001 that is not meaningful.
+
+\### Precision-recall curve on set-b
+
+```{r}
+#| label: pr-curve
+pr_df <- tibble(y = B$y, p = B$p) |>
+  arrange(desc(p)) |>
+  mutate(tp = cumsum(y), k = row_number(),
+         precision = tp / k, recall = tp / sum(y))
+prev_b <- mean(B$y)
+auprc_b <- sum(diff(c(0, pr_df$recall)) * pr_df$precision)
+
+ggplot(pr_df, aes(recall, precision)) +
+  geom_line(linewidth = 0.8) +
+  geom_hline(yintercept = prev_b, linetype = "dashed", colour = "grey40") +
+  annotate("text", x = 0.85, y = prev_b + 0.03,
+           label = sprintf("Death rate = %.1f%%", 100 * prev_b), size = 3.5) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(title = "Precision-recall curve, set-b",
+       subtitle = sprintf("Area under the PR curve = %.3f", auprc_b),
+       x = "Recall (sensitivity)", y = "Precision (positive predictive value)") +
+  theme_minimal(base_size = 11)
+```
+
+The curve stays well above the 14.2% death-rate baseline over almost the whole range, and the area under it is 0.544. It also shows that if we flag enough patients to catch about half of the deaths, roughly half of the people we flag actually die. Because deaths are a minority, AUROC can look impressive when there are so many survivors to rank. The precision-recall curve is more informative here because it shows how many of the patients we flag actually die.
+
+## 3.3 Calibration
+
+```{r}
+#| label: calib-fns
+calib_stats <- function(y, p) {
+  lp <- qlogis(pmin(pmax(p, 1e-8), 1 - 1e-8))
+  f_int <- glm(y ~ offset(lp), family = binomial())
+  f_slp <- glm(y ~ lp, family = binomial())
+  prev <- mean(y)
+  brier <- mean((p - y)^2)
+  tibble(
+    Intercept = unname(coef(f_int)[1]),
+    `Intercept lower` = unname(confint.default(f_int)[1, 1]),
+    `Intercept upper` = unname(confint.default(f_int)[1, 2]),
+    Slope = unname(coef(f_slp)["lp"]),
+    `Slope lower` = unname(confint.default(f_slp)["lp", 1]),
+    `Slope upper` = unname(confint.default(f_slp)["lp", 2]),
+    Brier = brier,
+    `Scaled Brier` = 1 - brier / (prev * (1 - prev)),
+    `Mean predicted` = mean(p),
+    `Observed rate` = prev
+  )
+}
+
+loess_curve <- function(y, p, set) {
+  fit <- loess(y ~ p, span = 0.75, degree = 2)
+  grid <- seq(quantile(p, 0.01), quantile(p, 0.99), length.out = 200)
+  pr <- predict(fit, newdata = data.frame(p = grid), se = TRUE)
+  tibble(set = set, p = grid, obs = pr$fit,
+         lo = pmax(0, pr$fit - 1.96 * pr$se.fit),
+         hi = pmin(1, pr$fit + 1.96 * pr$se.fit))
+}
+```
+
+```{r}
+#| label: calib-plot
+#| fig-width: 9
+#| fig-height: 5
+curve_df <- bind_rows(loess_curve(B$y, B$p, "set-b"), loess_curve(C$y, C$p, "set-c"))
+rug_df <- bind_rows(tibble(set = "set-b", p = B$p), tibble(set = "set-c", p = C$p))
+xmax <- max(curve_df$p)
+
+ggplot(curve_df, aes(p, obs)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.2) +
+  geom_line(linewidth = 0.9) +
+  geom_rug(data = rug_df, aes(x = p, y = NULL), sides = "b", alpha = 0.15) +
+  facet_wrap(~ set) +
+  coord_cartesian(xlim = c(0, xmax), ylim = c(0, 1)) +
+  labs(title = "Flexible calibration curves (loess, 95% band)",
+       subtitle = "Rug at the bottom shows where predicted risks fall; the curve is shown from the 1st to 99th percentile of predicted risk",
+       x = "Predicted risk of in-hospital death", y = "Observed death rate") +
+  theme_minimal(base_size = 11)
+```
+
+Set-b: the curve closely follows the line below around 0.25 but goes a little above towards the middle suggesting that observed deaths are slightly higher than predicted.In the right side of the plot, the curve goes closer to the line and the 95% band gets wider.
+
+Set-c: this curve behaves similar to set-b, but the curve goes above the line from about 0.1 to 0.7 wbere it goes back to the line and actually dips below it a bit at the right and the band is wider there as well.
+
+For the rug, most patients seem to have predicted risks below about 0.3 with the overall prevalence being the least above 0.5 So, we should trust the curve te most at low and moderate risk. It also explains why the bands widen towards the end of the curves.
+
+Together, this suggests the model's probabilities are roughly right, with a mild tendency to predict too low in the middle of the risk range.
+
+```{r}
+#| label: calib-table
+calib_tbl <- bind_rows(
+  calib_stats(B$y, B$p) |> mutate(Set = "set-b", .before = 1),
+  calib_stats(C$y, C$p) |> mutate(Set = "set-c", .before = 1)
+)
+calib_tbl |>
+  gt() |> fmt_number(-Set, decimals = 3) |>
+  tab_header(title = "Table 4. Calibration intercept, slope, and Brier scores")
+```
+
+Overall, the model's risk estimates are pretty well calibrated on both sets. On average it gets the level right: the intercepts are close to 0 (−0.007 on set-b and 0.026 on set-c, and both intervals include 0), and the average predicted risk matches the real death rate almost exactly. The slopes are a little above 1 (1.146 on set-b and 1.066 on set-c), which means the model is slightly too cautious. It underestimates risk slightly for patients in the middle of the range and you can see that in the curves.The band gets wider at high risk because there just aren't many patients there. The miscalibration is small, and set-c is consistent with a perfect slope of 1.
+
+## 3.4 Clinical Usefulness
+
+Decision curve analysis
+
+Net benefit at threshold t is TP/n minus FP/n times t/(1-t). SOFA is a score, not a risk, so it is turned into a risk with a logistic regression of death on SOFA fit on set-a (not on set-b or set-c). All curves are computed on stays with a recorded SOFA so the comparison uses the same patients.
+
+```{r}
+#| label: dca
+oa <- read_csv(file.path(data_dir, "Outcomes-a.txt"), col_types = cols())
+oa <- oa |> filter(SOFA >= 0)
+sofa_glm <- glm(`In-hospital_death` ~ SOFA, data = oa, family = binomial())
+
+net_benefit <- function(y, p, t) {
+  n <- length(y)
+  sapply(t, function(th) {
+    flag <- p >= th
+    sum(flag & y == 1) / n - sum(flag & y == 0) / n * th / (1 - th)
+  })
+}
+thr <- seq(0.02, 0.60, by = 0.01)
+
+dca_one <- function(S, set) {
+  keep <- S$df$sofa >= 0 & !is.na(S$df$sofa)
+  y <- S$y[keep]; p <- S$p[keep]
+  p_sofa <- predict(sofa_glm, newdata = data.frame(SOFA = S$df$sofa[keep]), type = "response")
+  prev <- mean(y)
+  bind_rows(
+    tibble(set = set, threshold = thr, strategy = "LASSO model", nb = net_benefit(y, p, thr)),
+    tibble(set = set, threshold = thr, strategy = "SOFA", nb = net_benefit(y, p_sofa, thr)),
+    tibble(set = set, threshold = thr, strategy = "Treat all",
+           nb = prev - (1 - prev) * thr / (1 - thr)),
+    tibble(set = set, threshold = thr, strategy = "Treat none", nb = 0)
+  )
+}
+dca_df <- bind_rows(dca_one(B, "set-b"), dca_one(C, "set-c"))
+
+ggplot(dca_df, aes(threshold, nb, colour = strategy, linetype = strategy)) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ set) +
+  coord_cartesian(ylim = c(-0.05, max(dca_df$nb[dca_df$strategy == "LASSO model"]) * 1.15)) +
+  labs(title = "Decision curve analysis",
+       x = "Risk threshold", y = "Net benefit", colour = NULL, linetype = NULL) +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+```
+
+From about 0.1 up to 0.6, the model has the highest net benefit on both sets. It's about 0.07 at a threshold of 0.2 and about 0.04 at 0.4. At very low thresholds (below about 0.1) everything looks similar, because if you'd step in at almost any level of risk, treating everyone is about as good as anything. Once the threshold goes above that, the model pulls ahead of SOFA, treating everyone, and treating no one, and the gap is biggest between about 0.15 and 0.4. SOFA drops to about 0.02 by a threshold of 0.15 and is close to 0 past 0.4, so it adds little over treating no one at higher thresholds. Set-b and set-c tell the same story.
+
+```{r}
+#|label: threshold
+
+thr_metrics <- function(y, p, t) {
+  flag <- p >= t
+  tp <- sum(flag & y == 1)
+  sens <- tp / sum(y == 1)
+  ppv  <- if (sum(flag) == 0) NA_real_ else tp / sum(flag)
+  tibble(Threshold = t, Sensitivity = sens, PPV = ppv,
+         `Flagged per 100` = 100 * mean(flag),
+         `Event 1 score` = min(sens, ppv))
+}
+
+grid <- seq(0.05, 0.80, by = 0.005)
+oof_scores <- bind_rows(lapply(grid, function(t) thr_metrics(oof_y, oof$logreg_pred, t)))
+t_star <- oof_scores$Threshold[which.max(oof_scores$`Event 1 score`)]
+
+use_tbl <- bind_rows(
+  thr_metrics(oof_y, oof$logreg_pred, t_star) |> mutate(Set = "set-a (CV, used to pick threshold)", .before = 1),
+  thr_metrics(B$y, B$p, t_star) |> mutate(Set = "set-b", .before = 1),
+  thr_metrics(C$y, C$p, t_star) |> mutate(Set = "set-c", .before = 1)
+)
+use_tbl |>
+  gt() |> fmt_number(c(Threshold, Sensitivity, PPV, `Event 1 score`), decimals = 3) |>
+  fmt_number(`Flagged per 100`, decimals = 1) |>
+  tab_header(title = sprintf("Table 5. Performance at the chosen threshold (predicted risk >= %.3f)", t_star))
+```
+
+For the clinical use, I'd flag patients at hour 48 for a goals-of-care conversation. I picked the threshold using only the set-a cross-validated predictions, at the point where sensitivity and PPV were about the same, which came out to a predicted risk of 0.29. Then I applied it unchanged to set-b and set-c. On set-b it flags about 14.5 of every 100 patients, catches about 54% of the deaths, and about 53% of the patients it flags actually die, which gives an event 1 score of 0.526. Set-c looks almost the same (sensitivity 0.525, PPV 0.521, 14.7 flagged per 100, event 1 score 0.521), and both are a bit better than the set-a numbers, so I don't think the threshold was tuned to look good. For any one flagged patient that's close to a coin flip, but the right comparison is the 14% chance of a random patient dying, so the flagged group is at about 3.7 times the baseline risk. I think this trade-off is fine enough. About half of the flagged patients survive, but they're still much sicker than average (a risk of at least 29% against a baseline of 14%), and a conversation about what a patient wants is worth having for someone at that level of risk anyway. Still, a false alarm isn't free. It can upset patients and families, and if clinicians treat the flag as a verdict instead of a reason to dig deeper into care, it could nudge care in a way that makes the prediction come true. We'd also miss about 46% of the deaths, so the flag shouldn't be the only way patients get identified.
+
+## 3.5 Subgroups
+
+Subgroups are defined on set-b: age group, sex, and ICU type. For each, the table shows stays, deaths, AUROC (95% CI), and calibration-in-the-large (the intercept from the offset model; 0 is ideal) next to the mean predicted risk and the observed rate. AUROC is not shown when a subgroup has fewer than 10 deaths or 10 survivors.
+
+```{r}
+#| label: subgroups
+d <- B$df
+d$p <- B$p
+d$age_grp <- cut(d$Age, c(-Inf, 49, 60, 70, 80, Inf),
+                 labels = c("<50", "50 to 60", "61 to 70", "71 to 80", "81+"))
+d$sex <- factor(d$Gender, levels = c(0, 1), labels = c("Female", "Male"))
+d$icu <- factor(d$ICUType, levels = 1:4,
+                labels = c("Coronary care", "Cardiac surgery", "Medical ICU", "Surgical ICU"))
+
+sub_row <- function(var, level, idx) {
+  y <- d$death[idx]; p <- d$p[idx]
+  out <- tibble(Variable = var, Group = level, Stays = length(y), Deaths = sum(y),
+                `Observed rate` = mean(y), `Mean predicted` = mean(p),
+                AUROC = NA_real_, Lower = NA_real_, Upper = NA_real_, CITL = NA_real_)
+  lp <- qlogis(pmin(pmax(p, 1e-8), 1 - 1e-8))
+  if (sum(y) >= 1 && sum(y == 0) >= 1) out$CITL <- unname(coef(glm(y ~ offset(lp), family = binomial()))[1])
+  if (sum(y) >= 10 && sum(y == 0) >= 10) {
+    ci <- as.numeric(pROC::ci.auc(pROC::roc(y, p, levels = c(0, 1), direction = "<", quiet = TRUE)))
+    out$AUROC <- ci[2]; out$Lower <- ci[1]; out$Upper <- ci[3]
+  }
+  out
+}
+sub_tbl <- bind_rows(
+  lapply(levels(d$age_grp), function(l) sub_row("Age group", l, which(d$age_grp == l))),
+  lapply(levels(d$sex),     function(l) sub_row("Sex", l, which(d$sex == l))),
+  lapply(levels(d$icu),     function(l) sub_row("ICU type", l, which(d$icu == l)))
+)
+sub_tbl |>
+  gt(groupname_col = "Variable") |>
+  fmt_percent(c(`Observed rate`, `Mean predicted`), decimals = 1) |>
+  fmt_number(c(AUROC, Lower, Upper, CITL), decimals = 3) |>
+  sub_missing(missing_text = "n/a") |>
+  cols_label(CITL = "Calib. intercept", Lower = "AUROC lower", Upper = "AUROC upper") |>
+  tab_header(title = "Table 6. Subgroup performance on set-b")
+```
+
+Overall the model holds up well across groups. It does equally well for women and men (AUROC 0.855 vs 0.860), and the rates it predicts match the real death rates closely in nearly every group. The clearest pattern is age. The AUROC drops steadily as patients get older, from 0.891 in patients under 50 to 0.818 in patients 81 and older, and the 81+ interval is the only age group that doesn't include the overall value of 0.857. The model still predicts the rising death rate well at every age (from 8.8% up to 23.3% observed), so it's ranking older patients a bit less sharply, not getting their risk wrong.The medical ICU is also a little lower than average (0.816). For calibration, the biggest misses are in cardiac surgery (intercept −0.342) and coronary care (−0.204), where it predicts somewhat too high, but cardiac surgery only has 34 deaths.Since I looked at 11 subgroups, a few differences could show up by chance. I'd treat the age trend as the one real pattern, since it's consistent across all five groups, and the medical ICU as worth looking into.
+
+```{r}
+#| label: subgroup-plot
+#| fig-height: 4.5
+sub_tbl |> filter(!is.na(AUROC)) |>
+  mutate(label = paste0(Variable, ": ", Group, " (n=", Stays, ", d=", Deaths, ")"),
+         label = factor(label, levels = rev(label))) |>
+  ggplot(aes(AUROC, label)) +
+  geom_pointrange(aes(xmin = Lower, xmax = Upper)) +
+  geom_vline(xintercept = ext$AUROC[1], linetype = "dashed", colour = "grey40") +
+  labs(title = "Subgroup AUROC on set-b", subtitle = "Dashed line = overall set-b AUROC",
+       x = "AUROC (95% CI)", y = NULL) +
+  theme_minimal(base_size = 10)
+```
+
+The model discriminates well in nearly every subgroup. The one clear pattern is age: AUROC falls steadily from about 0.89 in patients under 50 to about 0.82 in patients over 70, and the 81+ interval sits entirely below the overall value. Medical ICU is also a bit lower than average, while women and men look the same. The coronary care and cardiac surgery intervals are very wide because those groups have few deaths, so I wouldn't read much into them.
+
+## 3.6. Interpretation
+
+```{r}
+#| label: coefs
+#| fig-height: 7
+cf <- as.matrix(coef(fm$model))[, 1]
+cf <- cf[names(cf) != "(Intercept)"]
+cf_tbl <- tibble(Predictor = names(cf), Coefficient = unname(cf)) |>
+  filter(Coefficient != 0) |>
+  arrange(desc(abs(Coefficient))) |>
+  mutate(`Odds ratio per SD` = exp(Coefficient))
+
+cf_tbl |> slice_head(n = 20) |>
+  gt() |> fmt_number(c(Coefficient, `Odds ratio per SD`), decimals = 3) |>
+  tab_header(title = sprintf("Table 7. Top 20 of %d nonzero coefficients", nrow(cf_tbl)))
+
+cf_tbl |> slice_head(n = 20) |> arrange(Coefficient) |>
+  mutate(Predictor = factor(Predictor, levels = Predictor)) |>
+  ggplot(aes(Coefficient, Predictor)) +
+  geom_segment(aes(x = 0, xend = Coefficient, yend = Predictor)) +
+  geom_point() +
+  labs(title = "Largest coefficients of the final model", x = "Coefficient (per SD)", y = NULL) +
+  theme_minimal(base_size = 10)
+```
+
+The model relies the most on the patient's last Glasgow Coma Scale score. A higher final score means a much lower risk of death (an odds ratio of about 0.46 per standard deviation), and it's the largest coefficient. After that, older age and a higher last BUN push risk up the most, followed by bilirubin, glucose, lactate, and white blood cell count. These are all things we'd expect to go with a sicker patient, so the model is picking up on signals that are reasonable. Being in the cardiac surgery ICU and having more repeated measurements of some labs (like hematocrit and temperature) go with lower risk as well.I wouldn't read any of these as causes because the model only tells us what goes with death, not what would change the risk of it. An example is the number of times hematocrit, temperature, and pH were measured. Those counts reflect how closely the care team was watching a patient, so ordering more tests wouldn't lower anyone's risk. Even Temp_min and Temp_mean point in opposite directions, which is a sign that the model is splitting credit between correlated variables, so I wouldn't read either one on its own.
+
+## 3.7 Most Confident mistakes
+
+These are the five survivors with the highest predicted risk and the five deaths with the lowest predicted risk on set-b. For each patient, the "drivers" are the four predictors with the largest contribution to that patient's log odds (coefficient times the standardized value), shown with the raw value, or "imputed" if the value was missing and was filled with the set-a median. A positive contribution pushes risk up.
+
+The table below shows the patient ID, Predicted risk, Age, ICU Type, Number of imputed values, and their top drivers of risk.
+
+```{r}
+#| label: mistakes
+beta_nz <- cf[cf != 0]
+
+explain_row <- function(i) {
+  contrib <- beta_nz * B$x_sc[i, names(beta_nz)]
+  top <- head(order(abs(contrib), decreasing = TRUE), 4)
+  vals <- B$x_raw[i, names(beta_nz)[top]]
+  paste0(names(beta_nz)[top], " = ", ifelse(is.na(vals), "imputed", signif(vals, 3)),
+         " (", sprintf("%+.2f", contrib[top]), ")", collapse = "; ")
+}
+n_imputed_nz <- function(i) sum(is.na(B$x_raw[i, names(beta_nz)]))
+
+idx_fp <- head(order(ifelse(B$y == 0, B$p, -Inf), decreasing = TRUE), 5)
+idx_fn <- head(order(ifelse(B$y == 1, B$p, Inf)), 5)
+
+mk <- function(idx, type) {
+  tibble(Type = type, RecordID = B$df$RecordID[idx], Predicted = B$p[idx],
+         Age = B$df$Age[idx], ICUType = B$df$ICUType[idx],
+         `Imputed of nonzero predictors` = sapply(idx, n_imputed_nz),
+         Drivers = sapply(idx, explain_row))
+}
+mistakes <- bind_rows(mk(idx_fp, "Survived, high predicted risk"),
+                      mk(idx_fn, "Died, low predicted risk"))
+mistakes |>
+  gt(groupname_col = "Type") |>
+  fmt_percent(Predicted, decimals = 1) |>
+  cols_label(`Imputed of nonzero predictors` = paste0("Imputed (of ", length(beta_nz), ")")) |>
+  tab_header(title = "Table 8. Most confident mistakes on set-b")
+```
+
+**Survived**:
+
+-   ID: 151348
+
+    -   Predicted risk: 91%
+
+    -   A last GCS of 3 can come from the patient being sedated or having a breathing tube, but the data doesn't contain these measures. The last glucose of 706 could be an entry error as well.
+
+-   ID: 144653
+
+    -   Predicted risk: 90.8%
+
+    -   Similar to the previous patient, there must be information the data doesn't contain. With a mean lactate of 9.47 but a last measure of 5.5, it shows the patient was improving. But, because the model doesn't track the trends, just the summary we established it doesn't see the full story and that would be a model limitation.
+
+-   ID: 142993
+
+    -   Predicted risk: 86.7%
+
+    -   Their measures suggest that they would be very ill, but they survived. So, it is likely that the patient was receiving treatment such as dialysis. But that is information that the data doesn't contain. Also, this patient has much more imputed values (12) than the previous patients (4) mentioned so it could be a missingness issue as well.
+
+-   ID: 148973
+
+    -   Predicted risk: 85.3%
+
+    -   This patient is very ill based off their driving predictors and they are of advanced age. Similar to the previous patient there was likely treatment that the data doesn't contain that the patient survived with such poor labs.
+
+-   ID: 147603
+
+    -   Predicted risk: 80.9%
+
+    -   This patient is very ill as well and likely recieved some type of treatment that wasn't recorded. This patient was 90 so that would also drive risk.
+
+**Died**
+
+-   ID: 152270
+
+    -   Predicted risk: 1.4%
+
+    -   The biggest driver is a recorded weight of 295, which pulls the risk down by 1.10. That looks implausible (it may be pounds entered as kilograms), so I'd call this a data problem. The patient was also young so that lowered their risk. They also had 10 imputed values. So, the fact that there was a data entry error, the missingness, and possibly something that drove the risk of death that wasn't recorded could explain this mistake.
+
+-   ID: 147723
+
+    -   Predicted risk: 1.6%
+
+    -   This is a young patient, yet age is a main driver. They had 16 predictors imputed and this likely resulted in a lot of their drivers of risk not being accurately reported. There may even be information that is not measured that droke their true risk of death like an injury or illness.
+
+-   ID: 143448
+
+    -   Predicted risk: 1.7%
+
+    -   The low risk comes from a final GCS of 15 and being in ICUType 2 (cardiac surgery), a group with low death rates. Although the patient is 76, it doesn't push their risk up. At the end of the 48 hours, they seem to be stable so the explanation for why they died must be explained after that period. So, that would be that the data does not contain that information. There were also 14 predictors that were imputed and the missingness could have played a part as well.
+
+-   ID: 146206
+
+    -   Predicted risk: 1.7%
+
+    -   There isn't anything that stands out and there are few imputed values. It is possible that the patient had something going on after or during the 48 hour window that was not recorded.
+
+-   ID: 152476
+
+    -   Predicted risk: 1.8%
+
+    -   Like the previous patient the main driver were a;; recorded and there were no concerning signs within those drivers. Likely that the data does not contain the information.
+
+It is possible, though, that the model may be too confident about cardiac surgery patients who seem to be more stable.
+
+## 3.8 Written Conclusions
+
+**Clinical usefulness.** I would recommend this model for the goals-of-care use, as a notice for clinicians and not a decision-maker. The model's discrimination is strong (AUROC 0.857 on set-b and 0.858 on set-c, against 0.65 to 0.67 for SAPS-I and SOFA), and calibration is acceptable, with intercepts near 0 and the predictions aren't spread out enough, so they're pulled a little toward the average so they slightly underestimate risk for higher-risk patients. The decision curves show more net benefit than SOFA, treating everyone, or treating no one from about 0.1 to 0.6. At my threshold of 0.29, the model flags about 14.5 of every 100 patients and catches about 54% of deaths, and about 53% of flagged patients actually die. That means about half the flags are false alarms and nearly half the deaths are missed, which I think is acceptable for a conversation about what a patient wants, as long as it isn't the only way patients get identified.
+
+**Limitations.** There are a few things to keep in mind. All three sets come from the same 2012 data collection, so "external" here means new patients from the same source, not a different hospital system, and ICU care has changed since then. The model only uses the first 48 hours, so anyone who gets worse after that is invisible to it, and some stays ended before 48 hours, so for those patients it isn't a true 48-hour prediction. Lots of variables were only measured in some patients, and I filled in missing values with the set-a medians, which means a patient who was never measured looks average.The model also did a little worse for the oldest patients and for the medical ICU, and it was more uncertain for small groups like cardiac surgery. Finally, in-hospital death depends on things the data don't record, like sedation, treatments such as dialysis, and decisions to limit care, so some mistakes can't be fixed with this data.
+
+**Leakage risk.** Leakage could enter in three places: (1) through predictors that contain the future (length of stay, survival days, and the SAPS-I and SOFA scores were excluded from the predictors in Checkpoint 2); (2) through measurements after hour 48, which were dropped by the 0 to 48 hour filter, and the same filter is applied to set-b and set-c; and (3) through fitting any preprocessing or tuning on evaluation data. In this checkpoint the model, the imputation medians, and the scaling constants come from the saved set-a pipeline, the decision threshold was chosen from set-a out-of-fold predictions, SOFA was converted to a risk using set-a only, and set-b and set-c outcomes are used only to score predictions.
+
+**Causal reading.** I don't think I read any predictor causally in this report, but a few would be easy to read that way by mistake. The clearest are the measurement counts (HCT_count, Temp_count, pH_count), which lower the predicted risk, and it would be wrong to conclude that testing more often protects patients. The counts reflect how closely the care team was watching someone.FiO2 is similar, since a higher oxygen fraction goes with higher risk because sicker patients need more oxygen, not because oxygen causes death. Being in the cardiac surgery ICU lowers predicted risk, but that reflects who gets admitted there, not that the unit itself is protective. Even GCS, the strongest predictor, is a marker of how sick someone is, and a low score can come from sedation, so raising it wouldn't necessarily improve survival. And Temp_min and Temp_mean have opposite signs, which is a sign that the model is splitting credit between related variables. The model is for flagging patients who are likely to die, not for telling us what to change, and nobody should treat a predictor as a target for care.
+
+
+## AI Disclosure
+
+Claude(web) was used to help refine code and interpretations of output. A plus is that I could ask endless questions about what something means or why it may be so. A negative is that AI sometimes can provide long drawn out explantions for questions that I ask.
+
+
+## Session info
+
+```{r}
+#| label: session-info
+sessionInfo()
+```
